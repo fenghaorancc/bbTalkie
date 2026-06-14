@@ -96,13 +96,26 @@
 #define BUTTON_ACTIVE_LEVEL 0   // Active low (pressed = 0)
 #define LONG_PRESS_TIME_MS 2000 // 2 seconds for long press
 
+// 命令动画自动消失超时。超过该毫秒数后，循环播放的命令动画会停止，
+// 界面返回到 idle/speaking/receiving 状态。
+#define COMMAND_TIMEOUT_MS 15000 // 15 seconds 
+
 #define PING_MAGIC "PING"
 #define PING_MAGIC_LEN 4
 #define MAX_MAC_TRACK 9
 #define MAC_TIMEOUT_MS 20000
+
+// ===== 车队隔离：2 字节包头（编译期写死）=====
+// 包头 = { PACKET_MAGIC, TEAM_ID }，接收端校验匹配才处理，否则丢弃。
+// 给不同车队烧录时只需改 TEAM_ID。
+#define PACKET_MAGIC 0xBB      // 固定魔术字，标识 bbTalkie 的包
+#define TEAM_ID 0x01           // 车队号（0x00-0xFF），同队一致
+#define PACKET_HEADER_LEN 2    // 包头长度：魔术字 + 车队号
 int macCount = 1;
 int lastMacCount = 0;
 spi_oled_animation_t *anim_currentCommand = NULL;
+int64_t command_start_ms = 0; // 当前命令动画开始播放的时间戳（毫秒）
+volatile bool byebye_sound_done = false; // 关机音效是否播放完毕
 
 typedef struct
 {
@@ -234,12 +247,18 @@ static void esp_now_send_cb(const uint8_t *mac_addr, esp_now_send_status_t statu
 void send_data_esp_now(const uint8_t *data, size_t len)
 {
     size_t offset = 0;
+    // 每个分片前加 2 字节车队包头后再发送
+    uint8_t packet[PACKET_HEADER_LEN + ESP_NOW_PACKET_SIZE];
 
     while (offset < len)
     {
         size_t chunk_size = len - offset > ESP_NOW_PACKET_SIZE ? ESP_NOW_PACKET_SIZE : len - offset;
 
-        esp_err_t ret = esp_now_send(broadcast_mac, data + offset, chunk_size);
+        packet[0] = PACKET_MAGIC;
+        packet[1] = TEAM_ID;
+        memcpy(packet + PACKET_HEADER_LEN, data + offset, chunk_size);
+
+        esp_err_t ret = esp_now_send(broadcast_mac, packet, chunk_size + PACKET_HEADER_LEN);
         if (ret != ESP_OK)
         {
             ESP_LOGE(TAG, "ESP-NOW send failed at offset %zu: %s", offset, esp_err_to_name(ret));
@@ -268,10 +287,11 @@ bool get_esp_now_data(esp_now_recv_data_t *recv_data)
 // Fade in drawText
 void fade_in_drawCount(void *arg)
 {
-    const char *input_text = (const char *)arg;
+    char *input_text = (char *)arg;
     if (input_text == NULL || strlen(input_text) == 0)
     {
         printf("Invalid text\n");
+        free(input_text);
         vTaskDelete(NULL);
         return;
     }
@@ -284,10 +304,12 @@ void fade_in_drawCount(void *arg)
         }
         else
         {
+            free(input_text);
             vTaskDelete(NULL);
         }
         vTaskDelay(pdMS_TO_TICKS(1000 / 15));
     }
+    free(input_text);
     vTaskDelete(NULL);
 }
 
@@ -398,10 +420,20 @@ static void esp_now_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t 
 
     // Log reception
     
-    ESP_ERROR_CHECK(esp_wifi_connectionless_module_set_wake_interval(0));
-    ESP_LOGI(TAG, "Received %d bytes, RSSI: %d dBm", data_len, recv_info->rx_ctrl->rssi);
+    // 校验 2 字节车队包头：长度不足或魔术字/车队号不匹配一律丢弃，不做任何后续处理
+    if (data_len < PACKET_HEADER_LEN || data[0] != PACKET_MAGIC || data[1] != TEAM_ID)
+    {
+        return;
+    }
 
-    if (data_len == PING_MAGIC_LEN && memcmp(data, PING_MAGIC, PING_MAGIC_LEN) == 0) // PING MSG
+    // 剥离包头，后续逻辑全部基于 payload
+    const uint8_t *payload = data + PACKET_HEADER_LEN;
+    int payload_len = data_len - PACKET_HEADER_LEN;
+
+    ESP_ERROR_CHECK(esp_wifi_connectionless_module_set_wake_interval(0));
+    ESP_LOGI(TAG, "Received %d bytes (payload %d), RSSI: %d dBm", data_len, payload_len, recv_info->rx_ctrl->rssi);
+
+    if (payload_len == PING_MAGIC_LEN && memcmp(payload, PING_MAGIC, PING_MAGIC_LEN) == 0) // PING MSG
     {
         int64_t now = esp_timer_get_time() / 1000; // ms
         bool found = false;
@@ -437,18 +469,18 @@ static void esp_now_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t 
         }
     }
     // CMD: prefix handling
-    else if (data_len >= 4 && memcmp(data, "CMD:", 4) == 0)
+    else if (payload_len >= 4 && memcmp(payload, "CMD:", 4) == 0)
     {
-        if (data_len >= 5)
+        if (payload_len >= 5)
         {
             // Extract the command parameter after "CMD:"
             char cmd_param[32]; // Adjust size as needed
-            int param_len = data_len - 4;
+            int param_len = payload_len - 4;
             if (param_len >= sizeof(cmd_param))
             {
                 param_len = sizeof(cmd_param) - 1;
             }
-            memcpy(cmd_param, data + 4, param_len);
+            memcpy(cmd_param, payload + 4, param_len);
             cmd_param[param_len] = '\0';
 
             // Convert to integer and handle animation
@@ -465,18 +497,18 @@ static void esp_now_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t 
         }
     }
     // MSG: prefix handling
-    else if (data_len >= 4 && memcmp(data, "MSG:", 4) == 0)
+    else if (payload_len >= 4 && memcmp(payload, "MSG:", 4) == 0)
     {
-        if (data_len >= 5)
+        if (payload_len >= 5)
         {
             // Extract the message content after "MSG:"
             char msg_content[ESP_NOW_MAX_DATA_LEN_V2]; // Adjust size as needed
-            int content_len = data_len - 4;
+            int content_len = payload_len - 4;
             if (content_len >= sizeof(msg_content))
             {
                 content_len = sizeof(msg_content) - 1;
             }
-            memcpy(msg_content, data + 4, content_len);
+            memcpy(msg_content, payload + 4, content_len);
             msg_content[content_len] = '\0';
             ESP_LOGI(TAG, "Processed MSG: %s", msg_content);
 
@@ -501,8 +533,8 @@ static void esp_now_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t 
         esp_now_recv_data_t recv_data;
 
         // Copy data (with size check)
-        size_t copy_len = (data_len > ESP_NOW_MAX_DATA_LEN_V2) ? ESP_NOW_MAX_DATA_LEN_V2 : data_len;
-        memcpy(recv_data.data, data, copy_len);
+        size_t copy_len = (payload_len > ESP_NOW_MAX_DATA_LEN_V2) ? ESP_NOW_MAX_DATA_LEN_V2 : payload_len;
+        memcpy(recv_data.data, payload, copy_len);
         recv_data.data_len = copy_len;
 
         // Send to queue, don't block if full
@@ -601,9 +633,7 @@ void feed_Task(void *arg)
 
 void encode_adpcm(const int16_t *pcm_data, size_t pcm_len_bytes, uint8_t *adpcm_output, size_t *adpcm_len)
 {
-    // Register adpcm encoder
-    esp_audio_enc_register_default();
-    // Config
+    // Config (codecs are registered once in app_main)
     esp_adpcm_enc_config_t adpcm_cfg = {
         .sample_rate = SAMPLE_RATE,
         .bits_per_sample = BIT_DEPTH,
@@ -614,8 +644,13 @@ void encode_adpcm(const int16_t *pcm_data, size_t pcm_len_bytes, uint8_t *adpcm_
         .cfg = &adpcm_cfg,
         .cfg_sz = sizeof(adpcm_cfg)};
 
-    esp_audio_enc_handle_t encoder;
-    esp_audio_enc_open(&enc_cfg, &encoder);
+    esp_audio_enc_handle_t encoder = NULL;
+    if (esp_audio_enc_open(&enc_cfg, &encoder) != ESP_OK || encoder == NULL)
+    {
+        ESP_LOGE(TAG, "Failed to open ADPCM encoder");
+        *adpcm_len = 0;
+        return;
+    }
 
     // Prepare I/O frames with aligned length
     esp_audio_enc_in_frame_t in_frame = {
@@ -629,13 +664,14 @@ void encode_adpcm(const int16_t *pcm_data, size_t pcm_len_bytes, uint8_t *adpcm_
     // Encode
     esp_audio_enc_process(encoder, &in_frame, &out_frame);
     *adpcm_len = out_frame.encoded_bytes;
+
+    // Release the encoder to avoid leaking heap on every frame
+    esp_audio_enc_close(encoder);
 }
 
 void decode_adpcm(const uint8_t *adpcm_data, size_t adpcm_len, uint8_t *pcm_output, size_t *pcm_len)
 {
-    // Register adpcm decoder
-    esp_audio_dec_register_default();
-    // Config
+    // Config (codecs are registered once in app_main)
     esp_adpcm_dec_cfg_t adpcm_cfg = {
         .sample_rate = SAMPLE_RATE,
         .bits_per_sample = BIT_DEPTH / 4,
@@ -646,8 +682,13 @@ void decode_adpcm(const uint8_t *adpcm_data, size_t adpcm_len, uint8_t *pcm_outp
         .cfg = &adpcm_cfg,
         .cfg_sz = sizeof(adpcm_cfg)};
 
-    esp_audio_dec_handle_t decoder;
-    esp_audio_dec_open(&dec_cfg, &decoder);
+    esp_audio_dec_handle_t decoder = NULL;
+    if (esp_audio_dec_open(&dec_cfg, &decoder) != ESP_OK || decoder == NULL)
+    {
+        ESP_LOGE(TAG, "Failed to open ADPCM decoder");
+        *pcm_len = 0;
+        return;
+    }
 
     // Prepare I/O frames with aligned length
     esp_audio_dec_in_raw_t raw = {
@@ -661,6 +702,9 @@ void decode_adpcm(const uint8_t *adpcm_data, size_t adpcm_len, uint8_t *pcm_outp
     // Decode
     esp_audio_dec_process(decoder, &raw, &out_frame);
     *pcm_len = ADPCM_FRAME_SIZE * 2;//out_frame.len;
+
+    // Release the decoder to avoid leaking heap on every frame
+    esp_audio_dec_close(decoder);
 }
 
 void decode_Task(void *arg)
@@ -1183,6 +1227,19 @@ void oled_task(void *arg)
 
     while (!isShutdown)
     {
+        // 命令动画播放超过 COMMAND_TIMEOUT_MS 后自动结束，
+        // 避免一直循环等待按键。
+        if (is_command && command_start_ms != 0 &&
+            (esp_timer_get_time() / 1000 - command_start_ms) > COMMAND_TIMEOUT_MS)
+        {
+            is_command = false;
+            command_start_ms = 0;
+            if (anim_currentCommand != NULL)
+            {
+                anim_currentCommand->is_playing = false;
+            }
+        }
+
         if (is_command)
         {
             state = 3;
@@ -1213,11 +1270,15 @@ void oled_task(void *arg)
         if (state == 0 && activeMacCount != lastMacCount)
         {
             lastMacCount = activeMacCount;
-            // convert macCount from int to string
-            char macCountStr[2]; // Enough space for int range + null terminator
-            snprintf(macCountStr, sizeof(macCountStr), "%d", activeMacCount);
-            spi_oled_draw_square(&spi_ssd1327, 74, 38, 36, 36, SSD1327_GS_0);
-            xTaskCreate(fade_in_drawCount, "drawCount", 2048, macCountStr, 5, NULL);
+            // Heap-allocate the string: fade_in_drawCount reads it asynchronously
+            // across ~1s of vTaskDelay, so a stack buffer here would dangle.
+            char *macCountStr = malloc(8);
+            if (macCountStr != NULL)
+            {
+                snprintf(macCountStr, 8, "%d", activeMacCount);
+                spi_oled_draw_square(&spi_ssd1327, 74, 38, 36, 36, SSD1327_GS_0);
+                xTaskCreate(fade_in_drawCount, "drawCount", 2048, macCountStr, 5, NULL);
+            }
         }
         if (state != lastState)
         {
@@ -1271,6 +1332,7 @@ void oled_task(void *arg)
                     break;
                 }
                 anim_currentCommand->is_playing = true;
+                command_start_ms = esp_timer_get_time() / 1000; // 启动超时计时
                 xTaskCreate(animation_task, "customAnim", 2048, anim_currentCommand, 5, &anim_currentCommand->task_handle);
                 break;
             }
@@ -1682,6 +1744,11 @@ void app_main()
     ESP_ERROR_CHECK(ret);
 
     init_esp_now();
+
+    // Register audio codecs once. Previously this was called on every frame
+    // inside encode_adpcm/decode_adpcm, which is wasteful and error prone.
+    esp_audio_enc_register_default();
+    esp_audio_dec_register_default();
 
     ESP_ERROR_CHECK(esp_board_init(SAMPLE_RATE, 1, BIT_DEPTH));
 
