@@ -103,7 +103,7 @@
 #define PING_MAGIC "PING"
 #define PING_MAGIC_LEN 4
 #define MAX_MAC_TRACK 9
-#define MAC_TIMEOUT_MS 20000
+#define MAC_TIMEOUT_MS 5000
 
 // ===== 车队隔离：2 字节包头（编译期写死）=====
 // 包头 = { PACKET_MAGIC, TEAM_ID }，接收端校验匹配才处理，否则丢弃。
@@ -1261,10 +1261,17 @@ void oled_task(void *arg)
         int64_t now = esp_timer_get_time() / 1000; // ms
         for (int i = 0; i < MAX_MAC_TRACK; ++i)
         {
-            if (mac_track_list[i].valid && mac_track_list[i].last_seen_ms > now - 5000)
+            if (!mac_track_list[i].valid)
             {
-                activeMacCount++;
+                continue;
             }
+            // 超过 MAC_TIMEOUT_MS 未收到心跳：释放槽位，使其可被新设备复用
+            if (mac_track_list[i].last_seen_ms <= now - MAC_TIMEOUT_MS)
+            {
+                mac_track_list[i].valid = false;
+                continue;
+            }
+            activeMacCount++;
         }
 
         if (state == 0 && activeMacCount != lastMacCount)
